@@ -7,6 +7,10 @@ row values, and delivers the messages through the Microsoft Graph API.
 Template Variables:
     HTML templates use $variable syntax for placeholders (e.g., $first_name, $email).
     Available variables: $email, $first_name, $login_id, $access_code, $subject, $sender_email
+    Spreadsheet headers are matched case-insensitively. The recipient address is read from
+    "Mail" or "Email", the name from "Name" or "First_name".
+    The optional "CAM" column holds one or more addresses (separated by ; or ,) that are
+    added to CC of that recipient's message, on top of any global CC_EMAIL.
     $login_id and $access_code are read from the "Login ID" and "Access Code" XLS columns
     and rendered as empty strings when those cells are blank.
     This syntax is safe with CSS curly braces {} in your HTML.
@@ -91,7 +95,7 @@ import string
 import time
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 import requests
@@ -220,6 +224,7 @@ class Recipient:
     first_name: str
     subject: str
     context: Dict[str, str]
+    cc: List[str] = field(default_factory=list)
 
 
 class GraphMailer:
@@ -398,21 +403,20 @@ class GraphMailer:
         success_count = 0
         failed_recipients: List[Tuple[str, str]] = []  # (email, error_message)
         inline_attachments = inline_attachments or []
-        cc_recipient_entry = (
-            [{"emailAddress": {"address": addr.strip()}} for addr in cc_email.split(",") if addr.strip()]
-            if cc_email else None
-        )
+        global_cc = [addr.strip() for addr in cc_email.split(",") if addr.strip()] if cc_email else []
         last_send_timestamp: Optional[float] = None
         for recipient in recipients:
             total += 1
             template = string.Template(html_template)
             rendered_html = template.safe_substitute(recipient.context)
+            cc_addresses = _merge_cc(recipient.email, global_cc, recipient.cc)
             if dry_run:
                 logging.info(
-                    "[DRY-RUN] Would send: \n Subject: '%s' - Email: %s - Name: [%s]",
+                    "[DRY-RUN] Would send: \n Subject: '%s' - Email: %s - Name: [%s] - CC: %s",
                     recipient.subject,
                     recipient.email,
                     recipient.first_name,
+                    "; ".join(cc_addresses) or "-",
                 )
                 success_count += 1
                 continue
@@ -429,8 +433,10 @@ class GraphMailer:
                 },
                 "saveToSentItems": save_to_sent_items,
             }
-            if cc_recipient_entry:
-                payload["message"]["ccRecipients"] = deepcopy(cc_recipient_entry)
+            if cc_addresses:
+                payload["message"]["ccRecipients"] = [
+                    {"emailAddress": {"address": addr}} for addr in cc_addresses
+                ]
             message_attachments: List[Dict[str, str]] = []
             if inline_attachments:
                 message_attachments.extend(deepcopy(inline_attachments))
@@ -485,6 +491,31 @@ class GraphMailer:
             logging.warning("=" * 60)
 
 
+def _split_addresses(raw: str) -> List[str]:
+    """Split a spreadsheet cell holding addresses separated by ';', ',' or whitespace."""
+    return [part for part in re.split(r"[;,\s]+", raw) if part]
+
+
+def _merge_cc(to_address: str, *cc_lists: List[str]) -> List[str]:
+    """Combine CC lists, dropping duplicates (case-insensitive) and the To address."""
+    seen = {to_address.lower()}
+    merged: List[str] = []
+    for addresses in cc_lists:
+        for addr in addresses:
+            if addr.lower() not in seen:
+                seen.add(addr.lower())
+                merged.append(addr)
+    return merged
+
+
+def _find_col(col_map: Dict[str, int], *names: str) -> Optional[int]:
+    """Return the index of the first header in `names` present in the sheet."""
+    for name in names:
+        if name in col_map:
+            return col_map[name]
+    return None
+
+
 def _parse_recipients(
     xlsx_path: Path,
     *,
@@ -528,15 +559,16 @@ def _parse_recipients(
     }
 
     # Resolve column indices by header name.
-    email_col = col_map.get("mail")
-    name_col = col_map.get("name")
+    email_col = _find_col(col_map, "mail", "email")
+    name_col = _find_col(col_map, "name", "first_name")
     login_id_col = col_map.get("login id")
     access_code_col = col_map.get("access code")
     subject_col = col_map.get("subject")
+    cam_col = col_map.get("cam")
 
     if email_col is None:
         raise ConfigurationError(
-            "Required column 'Mail' not found in spreadsheet header. "
+            "Required column 'Mail' or 'Email' not found in spreadsheet header. "
             f"Found columns: {', '.join(_normalize(c) for c in header_row if c is not None)}"
         )
 
@@ -567,6 +599,12 @@ def _parse_recipients(
                 f"Row {idx} has no subject. Add a 'Subject' column in the spreadsheet "
                 "or provide --mail-subject / MAIL_SUBJECT as a fallback."
             )
+        cam_addresses = []
+        for addr in _split_addresses(_get(cam_col)):
+            if "@" in addr:
+                cam_addresses.append(addr)
+            else:
+                logging.warning("Row %d: ignoring invalid CAM address '%s'.", idx, addr)
         context = {
             "email": recipient_email,
             "first_name": first_name,
@@ -581,6 +619,7 @@ def _parse_recipients(
                 first_name=first_name,
                 subject=subject,
                 context=context,
+                cc=cam_addresses,
             )
         )
 
